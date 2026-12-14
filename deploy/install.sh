@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-if [[ $# -ne 1 ]]; then
-  printf 'Usage: sudo bash deploy/install.sh VPS_PUBLIC_IPV4\n' >&2
+if [[ $# -ne 1 && $# -ne 3 ]]; then
+  printf 'Usage: sudo bash deploy/install.sh EXISTING_HTTPS_HOST [CERTIFICATE_PATH PRIVATE_KEY_PATH]\n' >&2
   exit 2
 fi
 if [[ $EUID -ne 0 ]]; then
@@ -10,46 +10,50 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
-vps_ip="$1"
+site_host="$1"
+if [[ ! "$site_host" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z][a-zA-Z0-9-]*$ ]]; then
+  printf 'Pass the hostname of your existing HTTPS website, without a scheme, path, or port.\n' >&2
+  exit 2
+fi
 source_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
-site_url="https://$vps_ip:8443"
+site_url="https://$site_host:8443"
 config_dir=/etc/relay-chat
 app_dir=/opt/relay-chat
-state_dir=/var/lib/relay-chat
-acme_root="$state_dir/acme"
-certbot="$app_dir/certbot/bin/certbot"
 nginx_dir=/etc/nginx/conf.d
-ip_file="$config_dir/public-ip"
+target="$nginx_dir/relay-chat.conf"
+previous_acme="$nginx_dir/relay-chat-acme.conf"
 
-if ! command -v python3 >/dev/null || ! python3 - "$vps_ip" <<'PY'
-import ipaddress
-import sys
+if ! command -v python3 >/dev/null || ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))'; then
+  printf 'Python 3.10 or newer is required.\n' >&2
+  exit 1
+fi
+if ! command -v nginx >/dev/null || ! systemctl is-active --quiet nginx || [[ ! -d "$nginx_dir" ]]; then
+  printf 'This installer expects Nginx running under systemd with /etc/nginx/conf.d enabled.\n' >&2
+  exit 1
+fi
 
-try:
-    address = ipaddress.IPv4Address(sys.argv[1])
-except ipaddress.AddressValueError:
-    sys.exit(1)
-sys.exit(sys.version_info < (3, 10) or not address.is_global)
-PY
-then
-  printf 'Provide a public IPv4 address. Python 3.10 or newer is required.\n' >&2
-  exit 1
-fi
-if ! command -v nginx >/dev/null || ! systemctl is-active --quiet nginx; then
-  printf 'This installer expects an already-running Nginx systemd service.\n' >&2
-  exit 1
-fi
-if [[ ! -d "$nginx_dir" ]]; then
-  printf 'Nginx must include /etc/nginx/conf.d/*.conf.\n' >&2
-  exit 1
-fi
-if [[ -f "$ip_file" ]] && [[ "$(cat -- "$ip_file")" != "$vps_ip" ]]; then
-  printf 'An earlier Relay Chat deployment uses a different IP.\n' >&2
-  exit 1
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+
+# Undo the exact challenge-only configuration installed by the earlier IP-based setup.
+if [[ -f "$previous_acme" && -f "$config_dir/public-ip" ]]; then
+  previous_ip="$(cat -- "$config_dir/public-ip")"
+  if [[ "$previous_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    sed "s/@VPS_IP@/$previous_ip/g" -- "$source_dir/nginx/legacy-acme.conf.example" > "$work/legacy"
+    if cmp -s "$work/legacy" "$previous_acme"; then
+      mv -- "$previous_acme" "$work/previous-acme"
+      if ! nginx -t || ! systemctl reload nginx; then
+        mv -- "$work/previous-acme" "$previous_acme"
+        systemctl reload nginx || true
+        printf 'Could not remove the earlier Relay Chat challenge configuration.\n' >&2
+        exit 1
+      fi
+    fi
+  fi
 fi
 
 packages=()
-for package in curl python3-venv apache2-utils; do
+for package in curl openssl apache2-utils; do
   if [[ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true)" != installed ]]; then
     packages+=("$package")
   fi
@@ -59,96 +63,108 @@ if (("${#packages[@]}")); then
   apt-get install -y "${packages[@]}"
 fi
 
-install -d -m 0755 "$config_dir" "$app_dir/app/web" "$acme_root/.well-known/acme-challenge"
-install -d -m 0700 "$config_dir/acme" "$state_dir/certbot" /var/log/relay-chat
-printf '%s\n' "$vps_ip" > "$ip_file"
-
-replace_template() {
-  sed "s/@VPS_IP@/$vps_ip/g" -- "$1" > "$2"
+nginx -T > "$work/nginx-config"
+nginx_paths() {
+  awk -v directive="$1" '$1 == directive { value=$2; sub(/;$/, "", value); gsub(/"/, "", value); print value }' \
+    "$work/nginx-config"
+}
+safe_path() {
+  [[ "$1" =~ ^/[a-zA-Z0-9./_+@-]+$ && -r "$1" ]]
+}
+valid_certificate() {
+  safe_path "$1" && openssl verify -purpose sslserver -verify_hostname "$site_host" \
+    -untrusted "$1" "$1" > /dev/null 2>&1
+}
+matching_key() {
+  local cert_public key_public
+  safe_path "$2" &&
+    cert_public="$(openssl x509 -in "$1" -pubkey -noout 2>/dev/null)" &&
+    key_public="$(openssl pkey -in "$2" -pubout -passin pass: 2>/dev/null)" &&
+    [[ -n "$cert_public" && "$cert_public" == "$key_public" ]]
 }
 
-install_nginx_config() {
-  local template="$1" target="$2" workspace
-  workspace="$(mktemp -d)"
-  if [[ -f "$target" ]]; then
-    cp -p -- "$target" "$workspace/previous"
+certificate=""
+private_key=""
+if [[ $# -eq 3 ]]; then
+  if valid_certificate "$2" && matching_key "$2" "$3"; then
+    certificate="$2"
+    private_key="$3"
   fi
-  replace_template "$template" "$workspace/current"
-  install -m 0644 "$workspace/current" "$target"
-  if nginx -t > "$workspace/check" 2>&1 &&
-    ! grep -Fq "conflicting server name \"$vps_ip\"" "$workspace/check" &&
-    systemctl reload nginx; then
-    rm -rf -- "$workspace"
-    return
-  fi
-  cat -- "$workspace/check" >&2
-  if [[ -f "$workspace/previous" ]]; then
-    cp -p -- "$workspace/previous" "$target"
-  else
-    rm -f -- "$target"
-  fi
-  systemctl reload nginx || true
-  rm -rf -- "$workspace"
-  printf 'Nginx rejected the Relay Chat configuration. The preceding configuration was restored.\n' >&2
-  return 1
-}
+else
+  mapfile -t cert_candidates < <(nginx_paths ssl_certificate)
+  mapfile -t key_candidates < <(nginx_paths ssl_certificate_key)
+  for cert_candidate in "${cert_candidates[@]}"; do
+    if ! valid_certificate "$cert_candidate"; then
+      continue
+    fi
+    for key_candidate in "${key_candidates[@]}"; do
+      if matching_key "$cert_candidate" "$key_candidate"; then
+        certificate="$cert_candidate"
+        private_key="$key_candidate"
+        break 2
+      fi
+    done
+  done
+fi
 
-install_nginx_config "$source_dir/nginx/acme.conf" "$nginx_dir/relay-chat-acme.conf"
-probe="$(mktemp "$acme_root/.well-known/acme-challenge/relay-chat-XXXXXXXX")"
-trap 'rm -f -- "$probe"' EXIT
-chmod 0644 "$probe"
-printf 'relay-chat-validation\n' > "$probe"
-if [[ "$(curl --noproxy '*' --fail --silent --show-error --max-time 8 \
-    --connect-to "$vps_ip:80:127.0.0.1:80" \
-    "http://$vps_ip/.well-known/acme-challenge/$(basename -- "$probe")")" != relay-chat-validation ]]; then
-  printf 'Nginx is not serving the validation path on HTTP port 80 for this IP.\n' >&2
+if [[ -z "$certificate" ]]; then
+  printf 'No trusted Nginx certificate and matching key were found for %s.\n' "$site_host" >&2
+  printf 'You can pass the existing full chain path and private-key path as the next two arguments.\n' >&2
   exit 1
 fi
+printf 'Reusing the existing certificate for %s.\n' "$site_host"
 
-if [[ ! -x "$certbot" ]]; then
-  python3 -m venv "$app_dir/certbot"
-  "$app_dir/certbot/bin/python" -m pip install 'certbot>=5.4,<7'
-fi
-"$certbot" certonly --keep-until-expiring --webroot --webroot-path "$acme_root" \
-  --preferred-profile shortlived --ip-address "$vps_ip" --cert-name "$vps_ip" \
-  --config-dir "$config_dir/acme" --work-dir "$state_dir/certbot" --logs-dir /var/log/relay-chat
-
+install -d -m 0755 "$config_dir" "$app_dir/app/web"
 credential_file="$config_dir/htpasswd"
 if [[ ! -s "$credential_file" ]]; then
-  nginx_worker="$(nginx -T 2>/dev/null | awk '$1 == "user" && !found { sub(/;$/, "", $2); print $2; found=1 }')"
-  nginx_worker="${nginx_worker:-www-data}"
-  nginx_group="$(id -gn "$nginx_worker")"
+  nginx_group="$(awk '{ sub(/#.*/, ""); sub(/;[[:space:]]*$/, ""); if ($1 == "user") { print (NF > 2 ? $3 : $2); exit } }' "$work/nginx-config")"
+  nginx_group="${nginx_group:-www-data}"
+  if ! getent group "$nginx_group" >/dev/null; then
+    nginx_group="$(id -gn "$nginx_group")"
+  fi
   printf 'Choose a password for the Relay Chat username relay.\n'
-  umask 027
-  credentials="$(mktemp "$config_dir/htpasswd.XXXXXXXX")"
-  if ! htpasswd -B -C 10 "$credentials" relay; then
-    rm -f -- "$credentials"
+  credentials="$work/htpasswd"
+  if ! htpasswd -c -B -C 10 "$credentials" relay; then
     exit 1
   fi
-  chgrp "$nginx_group" "$credentials"
-  chmod 0640 "$credentials"
-  mv -f -- "$credentials" "$credential_file"
+  install -g "$nginx_group" -m 0640 "$credentials" "$credential_file"
 fi
 
 install -m 0644 "$source_dir/../app/relay_chat.py" "$app_dir/app/relay_chat.py"
 install -m 0644 "$source_dir/../app/web/"* "$app_dir/app/web/"
-install -m 0644 "$source_dir/systemd/relay-chat.service" \
-  "$source_dir/systemd/relay-chat-ip-renew.timer" /etc/systemd/system/
-replace_template "$source_dir/systemd/relay-chat-ip-renew.service" \
-  /etc/systemd/system/relay-chat-ip-renew.service
-chmod 0644 /etc/systemd/system/relay-chat-ip-renew.service
+install -m 0644 "$source_dir/systemd/relay-chat.service" /etc/systemd/system/relay-chat.service
 systemctl daemon-reload
-systemctl enable relay-chat.service relay-chat-ip-renew.timer
+systemctl enable relay-chat.service
 systemctl restart relay-chat.service
-systemctl start relay-chat-ip-renew.timer
 curl --noproxy '*' --fail --silent --show-error --retry 5 --retry-delay 1 \
   --retry-connrefused --max-time 4 http://127.0.0.1:17860/ > /dev/null
 
-install_nginx_config "$source_dir/nginx/relay-chat.conf" "$nginx_dir/relay-chat.conf"
-status="$(curl --noproxy '*' --silent --show-error --max-time 8 \
-  --connect-to "$vps_ip:8443:127.0.0.1:8443" -o /dev/null -w '%{http_code}' "$site_url/")"
-if [[ "$status" != 401 ]]; then
-  printf 'Expected the HTTPS login challenge, received HTTP %s.\n' "$status" >&2
+sed -e "s|@RELAY_HOST@|$site_host|g" \
+  -e "s|@TLS_CERTIFICATE@|$certificate|g" \
+  -e "s|@TLS_PRIVATE_KEY@|$private_key|g" \
+  "$source_dir/nginx/relay-chat.conf" > "$work/relay-chat.conf"
+if [[ -f "$target" ]]; then
+  cp -p -- "$target" "$work/previous-chat"
+fi
+install -m 0644 "$work/relay-chat.conf" "$target"
+if nginx -T > "$work/effective-config" 2> "$work/nginx-check" &&
+  grep -Fxq "# configuration file $target:" "$work/effective-config" &&
+  ! grep -Fq "conflicting server name \"$site_host\" on 0.0.0.0:8443" "$work/nginx-check" &&
+  systemctl reload nginx &&
+  curl --noproxy '*' --silent --show-error --max-time 8 --retry 4 --retry-connrefused --retry-delay 1 \
+    --connect-to "$site_host:8443:127.0.0.1:8443" -D "$work/http-headers" -o /dev/null "$site_url/" &&
+  grep -Eiq '^HTTP/[^ ]+ 401\b' "$work/http-headers" &&
+  grep -Fiq 'WWW-Authenticate: Basic realm="Relay Chat"' "$work/http-headers"; then
+  printf 'HTTPS and the Relay Chat login are responding on port 8443.\n'
+else
+  cat -- "$work/nginx-check" >&2
+  if [[ -f "$work/previous-chat" ]]; then
+    cp -p -- "$work/previous-chat" "$target"
+  else
+    rm -f -- "$target"
+  fi
+  systemctl reload nginx || true
+  printf 'The new port did not pass the HTTPS login check. The prior Nginx configuration was restored.\n' >&2
   exit 1
 fi
 
@@ -157,5 +173,5 @@ if command -v ufw >/dev/null && ufw status | grep -q '^Status: active'; then
 fi
 printf '\nOpen %s using the username relay.\n' "$site_url"
 if ! curl --noproxy '*' --fail --silent --max-time 5 http://127.0.0.1:11435/api/tags >/dev/null; then
-  printf 'The interface is up. Start the Kaggle reverse tunnel to bring the model online.\n'
+  printf 'Relay Chat is running. Start the Kaggle reverse tunnel to bring the model online.\n'
 fi
