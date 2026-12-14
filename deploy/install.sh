@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 if [[ $# -ne 1 && $# -ne 3 ]]; then
-  printf 'Usage: sudo bash deploy/install.sh EXISTING_HTTPS_HOST [CERTIFICATE_PATH PRIVATE_KEY_PATH]\n' >&2
+  printf 'Usage: sudo bash deploy/install.sh VPS_IPV4_OR_HTTPS_HOST [CERTIFICATE_PATH PRIVATE_KEY_PATH]\n' >&2
   exit 2
 fi
 if [[ $EUID -ne 0 ]]; then
@@ -10,9 +10,33 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
+if ! command -v python3 >/dev/null || ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))'; then
+  printf 'Python 3.10 or newer is required.\n' >&2
+  exit 1
+fi
+
 site_host="$1"
-if [[ ! "$site_host" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z][a-zA-Z0-9-]*$ ]]; then
-  printf 'Pass the hostname of your existing HTTPS website, without a scheme, path, or port.\n' >&2
+ip_mode=false
+verification_option=-verify_hostname
+if [[ "$site_host" =~ ^[0-9.]+$ ]]; then
+  if ! python3 - "$site_host" <<'PY'
+import ipaddress
+import sys
+
+try:
+    address = ipaddress.IPv4Address(sys.argv[1])
+except ipaddress.AddressValueError:
+    sys.exit(1)
+sys.exit(not address.is_global)
+PY
+  then
+    printf 'Pass a public IPv4 address for the VPS.\n' >&2
+    exit 2
+  fi
+  ip_mode=true
+  verification_option=-verify_ip
+elif [[ ! "$site_host" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z][a-zA-Z0-9-]*$ ]]; then
+  printf 'Pass the VPS IPv4 address or existing HTTPS hostname without a scheme, path, or port.\n' >&2
   exit 2
 fi
 source_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
@@ -23,16 +47,12 @@ nginx_dir=/etc/nginx/conf.d
 target="$nginx_dir/relay-chat.conf"
 previous_acme="$nginx_dir/relay-chat-acme.conf"
 
-if ! command -v python3 >/dev/null || ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))'; then
-  printf 'Python 3.10 or newer is required.\n' >&2
-  exit 1
-fi
 if ! command -v nginx >/dev/null || ! systemctl is-active --quiet nginx || [[ ! -d "$nginx_dir" ]]; then
   printf 'This installer expects Nginx running under systemd with /etc/nginx/conf.d enabled.\n' >&2
   exit 1
 fi
 
-work="$(mktemp -d)"
+work="$(mktemp -d /run/relay-chat-install.XXXXXXXX)"
 trap 'rm -rf -- "$work"' EXIT
 
 # Undo the exact challenge-only configuration installed by the earlier IP-based setup.
@@ -72,7 +92,7 @@ safe_path() {
   [[ "$1" =~ ^/[a-zA-Z0-9./_+@-]+$ && -r "$1" ]]
 }
 valid_certificate() {
-  safe_path "$1" && openssl verify -purpose sslserver -verify_hostname "$site_host" \
+  safe_path "$1" && openssl verify -purpose sslserver "$verification_option" "$site_host" \
     -untrusted "$1" "$1" > /dev/null 2>&1
 }
 matching_key() {
@@ -83,9 +103,57 @@ matching_key() {
     [[ -n "$cert_public" && "$cert_public" == "$key_public" ]]
 }
 
+create_ip_certificate() {
+  local tls_dir="$1" ca_key="$work/ip-ca.key"
+  umask 077
+  openssl req -x509 -newkey rsa:3072 -noenc -sha256 -days 400 \
+    -subj "/CN=Relay Chat IP CA $site_host" \
+    -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+    -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+    -addext 'subjectKeyIdentifier=hash' \
+    -addext "nameConstraints=critical,permitted;IP:$site_host/255.255.255.255" \
+    -keyout "$ca_key" -out "$work/ca.pem" 2> "$work/openssl.log"
+  openssl req -new -newkey rsa:2048 -noenc -sha256 \
+    -subj "/CN=$site_host" -keyout "$work/server.key" -out "$work/server.csr" \
+    2>> "$work/openssl.log"
+  cat > "$work/server.ext" <<EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=IP:$site_host
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid,issuer
+EOF
+  openssl x509 -req -sha256 -days 365 -in "$work/server.csr" \
+    -CA "$work/ca.pem" -CAkey "$ca_key" -CAcreateserial -extfile "$work/server.ext" \
+    -out "$work/server.pem" 2>> "$work/openssl.log"
+  rm -f -- "$ca_key"
+  openssl verify -CAfile "$work/ca.pem" -purpose sslserver -verify_ip "$site_host" \
+    "$work/server.pem" > /dev/null
+  openssl x509 -in "$work/ca.pem" -outform DER -out "$work/ca.cer"
+  install -d -m 0700 "$config_dir/ip-tls" "$tls_dir"
+  install -m 0644 "$work/ca.pem" "$work/ca.cer" "$work/server.pem" "$tls_dir/"
+  install -m 0600 "$work/server.key" "$tls_dir/server.key"
+  umask 022
+}
+
 certificate=""
 private_key=""
-if [[ $# -eq 3 ]]; then
+client_ca=""
+curl_tls=()
+if "$ip_mode" && [[ $# -eq 1 ]]; then
+  tls_dir="$config_dir/ip-tls/$site_host"
+  certificate="$tls_dir/server.pem"
+  private_key="$tls_dir/server.key"
+  client_ca="$tls_dir/ca.cer"
+  if [[ ! -s "$client_ca" ]] ||
+    ! openssl verify -CAfile "$tls_dir/ca.pem" -purpose sslserver -verify_ip "$site_host" \
+      "$certificate" > /dev/null 2>&1 ||
+    ! matching_key "$certificate" "$private_key"; then
+    create_ip_certificate "$tls_dir"
+  fi
+  curl_tls=(--cacert "$tls_dir/ca.pem")
+elif [[ $# -eq 3 ]]; then
   if valid_certificate "$2" && matching_key "$2" "$3"; then
     certificate="$2"
     private_key="$3"
@@ -112,7 +180,9 @@ if [[ -z "$certificate" ]]; then
   printf 'You can pass the existing full chain path and private-key path as the next two arguments.\n' >&2
   exit 1
 fi
-printf 'Reusing the existing certificate for %s.\n' "$site_host"
+if [[ -z "$client_ca" ]]; then
+  printf 'Using the existing certificate for %s.\n' "$site_host"
+fi
 
 install -d -m 0755 "$config_dir" "$app_dir/app/web"
 credential_file="$config_dir/htpasswd"
@@ -136,8 +206,11 @@ install -m 0644 "$source_dir/systemd/relay-chat.service" /etc/systemd/system/rel
 systemctl daemon-reload
 systemctl enable relay-chat.service
 systemctl restart relay-chat.service
-curl --noproxy '*' --fail --silent --show-error --retry 5 --retry-delay 1 \
-  --retry-connrefused --max-time 4 http://127.0.0.1:17860/ > /dev/null
+if ! curl --noproxy '*' --fail --silent --retry 5 --retry-delay 1 \
+  --retry-connrefused --max-time 4 http://127.0.0.1:17860/ > /dev/null; then
+  printf 'Relay Chat did not start on port 17860. Check systemctl status relay-chat.service.\n' >&2
+  exit 1
+fi
 
 sed -e "s|@RELAY_HOST@|$site_host|g" \
   -e "s|@TLS_CERTIFICATE@|$certificate|g" \
@@ -152,6 +225,7 @@ if nginx -T > "$work/effective-config" 2> "$work/nginx-check" &&
   ! grep -Fq "conflicting server name \"$site_host\" on 0.0.0.0:8443" "$work/nginx-check" &&
   systemctl reload nginx &&
   curl --noproxy '*' --silent --show-error --max-time 8 --retry 4 --retry-connrefused --retry-delay 1 \
+    "${curl_tls[@]}" \
     --connect-to "$site_host:8443:127.0.0.1:8443" -D "$work/http-headers" -o /dev/null "$site_url/" &&
   grep -Eiq '^HTTP/[^ ]+ 401\b' "$work/http-headers" &&
   grep -Fiq 'WWW-Authenticate: Basic realm="Relay Chat"' "$work/http-headers"; then
@@ -172,6 +246,10 @@ if command -v ufw >/dev/null && ufw status | grep -q '^Status: active'; then
   ufw allow 8443/tcp
 fi
 printf '\nOpen %s using the username relay.\n' "$site_url"
+if [[ -n "$client_ca" ]]; then
+  printf 'Download and trust this Relay Chat CA on your device first: %s\n' "$client_ca"
+  openssl x509 -inform DER -in "$client_ca" -noout -fingerprint -sha256
+fi
 if ! curl --noproxy '*' --fail --silent --max-time 5 http://127.0.0.1:11435/api/tags >/dev/null; then
   printf 'Relay Chat is running. Start the Kaggle reverse tunnel to bring the model online.\n'
 fi
