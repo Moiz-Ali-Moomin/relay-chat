@@ -73,7 +73,7 @@ if [[ -f "$previous_acme" && -f "$config_dir/public-ip" ]]; then
 fi
 
 packages=()
-for package in curl openssl apache2-utils; do
+for package in curl openssl apache2-utils iproute2; do
   if [[ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true)" != installed ]]; then
     packages+=("$package")
   fi
@@ -212,6 +212,55 @@ if ! curl --noproxy '*' --fail --silent --retry 5 --retry-delay 1 \
   exit 1
 fi
 
+# `systemctl reload nginx` only signals the master and returns at once. The old
+# workers keep accepting on the shared listening socket with the previous
+# configuration until they process the shutdown request, so a check sent right
+# after the reload can reach the old server block and its certificate. Wait until
+# every pre-reload worker has released the 8443 listener and a new worker owns it.
+nginx_master() {
+  local master
+  master="$(systemctl show --property MainPID --value nginx)"
+  [[ "$master" =~ ^[1-9][0-9]*$ ]] && printf '%s\n' "$master"
+}
+reload_nginx() {
+  local master old_workers pid attempt new stale
+  master="$(nginx_master)" || return 1
+  old_workers=" $(pgrep -P "$master" | tr '\n' ' ' || true) "
+  systemctl reload nginx || return 1
+  for ((attempt = 0; attempt < 100; attempt++)); do
+    new=false
+    stale=false
+    while read -r pid; do
+      [[ -z "$pid" || "$pid" == "$master" ]] && continue
+      if [[ "$old_workers" == *" $pid "* ]]; then
+        stale=true
+      else
+        new=true
+      fi
+    done < <(ss -Hltnp 'sport = :8443' | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u)
+    if "$new" && ! "$stale"; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  printf 'Nginx did not finish reloading onto port 8443 within 10 seconds.\n' >&2
+  return 1
+}
+
+# Compare the certificate Nginx actually presents with the one just configured.
+# Clients that connect to an IP address send no SNI, so IP mode checks without it.
+expected_fingerprint="$(openssl x509 -in "$certificate" -noout -fingerprint -sha256)"
+served_certificate_matches() {
+  local sni=(-servername "$site_host")
+  if "$ip_mode"; then
+    sni=(-noservername)
+  fi
+  rm -f -- "$work/served.pem"
+  timeout 10 openssl s_client -connect 127.0.0.1:8443 "${sni[@]}" < /dev/null 2> /dev/null |
+    openssl x509 -out "$work/served.pem" 2> /dev/null || return 1
+  [[ "$(openssl x509 -in "$work/served.pem" -noout -fingerprint -sha256)" == "$expected_fingerprint" ]]
+}
+
 sed -e "s|@RELAY_HOST@|$site_host|g" \
   -e "s|@TLS_CERTIFICATE@|$certificate|g" \
   -e "s|@TLS_PRIVATE_KEY@|$private_key|g" \
@@ -223,7 +272,8 @@ install -m 0644 "$work/relay-chat.conf" "$target"
 if nginx -T > "$work/effective-config" 2> "$work/nginx-check" &&
   grep -Fxq "# configuration file $target:" "$work/effective-config" &&
   ! grep -Fq "conflicting server name \"$site_host\" on 0.0.0.0:8443" "$work/nginx-check" &&
-  systemctl reload nginx &&
+  reload_nginx &&
+  served_certificate_matches &&
   curl --noproxy '*' --silent --show-error --max-time 8 --retry 4 --retry-connrefused --retry-delay 1 \
     "${curl_tls[@]}" \
     --connect-to "$site_host:8443:127.0.0.1:8443" -D "$work/http-headers" -o /dev/null "$site_url/" &&
@@ -232,6 +282,11 @@ if nginx -T > "$work/effective-config" 2> "$work/nginx-check" &&
   printf 'HTTPS and the Relay Chat login are responding on port 8443.\n'
 else
   cat -- "$work/nginx-check" >&2
+  if [[ -s "$work/served.pem" ]]; then
+    printf 'Expected certificate: %s\n' "$expected_fingerprint" >&2
+    printf 'Certificate served on port 8443:\n' >&2
+    openssl x509 -in "$work/served.pem" -noout -fingerprint -sha256 -subject -ext subjectAltName >&2 || true
+  fi
   if [[ -f "$work/previous-chat" ]]; then
     cp -p -- "$work/previous-chat" "$target"
   else
