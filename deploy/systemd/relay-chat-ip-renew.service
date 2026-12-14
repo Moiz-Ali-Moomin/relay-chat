@@ -1,0 +1,8 @@
+[Unit]
+Description=Renew the Relay Chat VPS IP HTTPS certificate
+Wants=network-online.target
+After=network-online.target nginx.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/relay-chat/certbot/bin/certbot renew --non-interactive --cert-name @VPS_IP@ --config-dir /etc/relay-chat/acme --work-dir /var/lib/relay-chat/certbot --logs-dir /var/log/relay-chat --deploy-hook "/usr/bin/systemctl reload nginx"

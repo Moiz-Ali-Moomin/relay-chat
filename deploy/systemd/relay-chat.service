@@ -1,0 +1,19 @@
+[Unit]
+Description=Relay Chat web app for Kaggle Ollama
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+ExecStart=/usr/bin/python3 /opt/relay-chat/app/relay_chat.py --no-browser --port 17860 --ollama-port 11435
+WorkingDirectory=/opt/relay-chat/app
+Environment=PYTHONDONTWRITEBYTECODE=1
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target
