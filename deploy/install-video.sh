@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (( EUID != 0 || $# > 1 )); then
-    echo "Usage: sudo bash install-video.sh [KAGGLE_USERNAME]" >&2
+if (( EUID != 0 || $# > 2 )); then
+    echo "Usage: sudo bash install-video.sh [KAGGLE_USERNAME [TOKEN_FILE]]" >&2
     exit 2
 fi
 
@@ -12,6 +12,8 @@ service=relay-chat.service
 dropin=/etc/systemd/system/$service.d/50-video.conf
 credential=/etc/relay-chat/kaggle-token
 username="${1:-}"
+token_file="${2:-}"
+credential_stage=
 
 if [[ ! -f "$relay/app/relay_chat.py" ]] || ! systemctl is-active --quiet "$service"; then
     echo "Start the existing Relay Chat VPS service before installing the video upgrade." >&2
@@ -36,6 +38,22 @@ if [[ -n "$username" && ! "$username" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]{1,63}$ ]]; t
     exit 2
 fi
 
+if (( $# == 2 )); then
+    if [[ -z "$username" || ! -f "$token_file" || ! -r "$token_file" ]] ||
+        ! grep -q '[^[:space:]]' -- "$token_file"; then
+        echo "Provide a Kaggle username and a readable, non-empty token file." >&2
+        exit 2
+    fi
+fi
+
+cleanup_credential_stage() {
+    if [[ -n "$credential_stage" ]]; then
+        rm -f -- "$credential_stage/new" "$credential_stage/previous"
+        rmdir -- "$credential_stage"
+    fi
+}
+trap cleanup_credential_stage EXIT
+
 backup="$(mktemp -d /var/backups/relay-chat-video.XXXXXX)"
 cp -a "$relay/app" "$backup/app"
 if [[ -f "$dropin" ]]; then cp -a "$dropin" "$backup/50-video.conf"; fi
@@ -48,17 +66,26 @@ if [[ -n "$username" ]]; then
         }
         "$relay/kaggle/bin/python" -m pip install 'kaggle~=2.2.5'
     fi
-    if [[ ! -s "$credential" ]]; then
-        printf 'Paste your Kaggle API token here (hidden), then press Enter.\n'
-        read -rs video_token
-        if [[ -z "$video_token" ]]; then
-            echo "A Kaggle API token is required for new generations." >&2
-            exit 2
+    if [[ -n "$token_file" || ! -s "$credential" ]]; then
+        credential_dir="$(dirname -- "$credential")"
+        mkdir -p -- "$credential_dir"
+        credential_stage="$(mktemp -d "$credential_dir/.relay-token.XXXXXX")"
+        if [[ -s "$credential" ]]; then
+            install -m 0600 -- "$credential" "$credential_stage/previous"
         fi
-        install -d -m 0755 /etc/relay-chat
-        install -m 0600 /dev/null "$credential"
-        printf '%s\n' "$video_token" > "$credential"
-        unset video_token
+        if [[ -n "$token_file" ]]; then
+            install -m 0600 -- "$token_file" "$credential_stage/new"
+        else
+            printf 'Paste your Kaggle API token here (hidden), then press Enter.\n'
+            read -rs video_token
+            if [[ -z "$video_token" ]]; then
+                echo "A Kaggle API token is required for new generations." >&2
+                exit 2
+            fi
+            (umask 077; printf '%s\n' "$video_token" > "$credential_stage/new")
+            unset video_token
+        fi
+        mv -fT -- "$credential_stage/new" "$credential"
     fi
 fi
 
@@ -102,6 +129,9 @@ if sys.argv[2] and not data["kaggle"]:
 fi
 
 if [[ "$ready" != true ]]; then
+    if [[ -n "$credential_stage" && -f "$credential_stage/previous" ]]; then
+        mv -fT -- "$credential_stage/previous" "$credential"
+    fi
     cp -a "$backup/app/." "$relay/app/"
     if [[ -f "$backup/50-video.conf" ]]; then
         cp -a "$backup/50-video.conf" "$dropin"

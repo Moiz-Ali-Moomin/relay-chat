@@ -70,7 +70,15 @@ To enable new Kaggle renders, run the installer with your Kaggle profile usernam
 sudo bash deploy/install-video.sh YOUR_KAGGLE_USERNAME
 ```
 
-Enter your Kaggle API token at the hidden VPS terminal prompt. If Debian is missing virtual environment support, install `python3-venv` first. Refresh Relay Chat, select **Video on Kaggle**, then send a motion prompt such as “Slowly push toward the globe and keep both subjects in frame.” The job status and **Download MP4** appear in the chat. New generations require Kaggle GPU access and internet enabled for notebook runs.
+Enter your Kaggle API token at the hidden VPS terminal prompt. If the token is already in a file on the VPS, pass that file as the second argument:
+
+```bash
+sudo bash deploy/install-video.sh YOUR_KAGGLE_USERNAME "$HOME/.kaggle/access_token"
+```
+
+The installer copies the token into the root-only Relay Chat credential file. Pass the token file again after updating it to replace the service's saved token. Runs without a token file reuse the saved token.
+
+If Debian is missing virtual environment support, install `python3-venv` first. Refresh Relay Chat, select **Video on Kaggle**, then send a motion prompt such as “Slowly push toward the globe and keep both subjects in frame.” The job status and **Download MP4** appear in the chat. New generations require Kaggle GPU access and internet enabled for notebook runs.
 
 ## Run on your PC
 
