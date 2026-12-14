@@ -62,7 +62,7 @@ On the VPS, from this checkout, run:
 sudo bash deploy/install-video.sh
 ```
 
-Refresh the existing Relay Chat page and choose **Video demo**. The service must already be running, and Blender and FFmpeg must be installed on the VPS.
+Refresh the existing Relay Chat page and choose **Video demo**. The service must already be running, and Blender, FFmpeg, and FFprobe must be installed in a system-wide location visible to the service. On Debian, `sudo apt-get install blender ffmpeg` provides these tools.
 
 To enable new Kaggle renders, run the installer with your Kaggle profile username:
 

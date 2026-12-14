@@ -105,7 +105,9 @@ class RelayHandler(BaseHTTPRequestHandler):
         if path == "/api/models":
             self.get_models()
         elif path == "/api/video":
-            options = self.server.videos.options() if self.server.videos else {"demo": False, "kaggle": False}
+            options = self.server.videos.options() if self.server.videos else {
+                "demo": False, "kaggle": False, "missing": ["Video job storage configuration"],
+            }
             self.json_response(200, options)
         elif match := re.fullmatch(rf"/api/video/({JOB_ID})(/file)?", path):
             self.get_video(*match.groups())

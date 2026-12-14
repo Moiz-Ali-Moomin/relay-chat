@@ -37,12 +37,20 @@ class VideoJobs:
         return cls(root) if root else None
 
     def options(self):
-        deps = all(shutil.which(tool) for tool in ("blender", "ffmpeg", "ffprobe"))
-        kaggle = (
-            deps and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{1,63}", self.owner)
-            and os.access(self.cli, os.X_OK) and self.token_path.is_file()
-        )
-        return {"demo": deps, "kaggle": bool(kaggle)}
+        missing = [tool for tool in ("blender", "ffmpeg", "ffprobe") if not shutil.which(tool)]
+        kaggle_missing = []
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{1,63}", self.owner):
+            kaggle_missing.append("Kaggle username")
+        if not os.access(self.cli, os.X_OK):
+            kaggle_missing.append("Kaggle CLI")
+        if not self.token_path.is_file() or not os.access(self.token_path, os.R_OK):
+            kaggle_missing.append("Kaggle API token")
+        options = {"demo": not missing, "kaggle": not (missing or kaggle_missing)}
+        if missing:
+            options["missing"] = missing
+        if kaggle_missing:
+            options["kaggleMissing"] = kaggle_missing
+        return options
 
     def get(self, job_id):
         if not re.fullmatch(JOB_ID, job_id):

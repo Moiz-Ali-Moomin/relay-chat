@@ -17,9 +17,17 @@ if [[ ! -f "$relay/app/relay_chat.py" ]] || ! systemctl is-active --quiet "$serv
     echo "Start the existing Relay Chat VPS service before installing the video upgrade." >&2
     exit 1
 fi
-for tool in blender ffmpeg ffprobe curl; do
-    if ! command -v "$tool" >/dev/null; then
-        echo "Install $tool on the VPS and rerun this script." >&2
+# The systemd service starts with its own PATH and cannot see home directories.
+service_path=/usr/bin:/usr/local/bin:/bin:/usr/sbin:/usr/local/sbin:/sbin
+for tool in blender ffmpeg ffprobe; do
+    tool_path="$(PATH="$service_path" type -P "$tool" || true)"
+    resolved="$(readlink -f -- "$tool_path" 2>/dev/null || true)"
+    if [[ -z "$resolved" || ! -x "$resolved" || "$resolved" =~ ^/(root|home|run/user)(/|$) ]]; then
+        if [[ "$tool" == blender ]]; then
+            echo "Relay Chat needs a system-wide Blender executable. On Debian, run: sudo apt-get install blender" >&2
+        else
+            echo "Relay Chat needs system-wide ffmpeg and ffprobe. On Debian, run: sudo apt-get install ffmpeg" >&2
+        fi
         exit 1
     fi
 done
@@ -57,10 +65,11 @@ fi
 install -d -m 0755 "$relay/app/video" "$(dirname -- "$dropin")"
 install -m 0644 "$project/app/relay_chat.py" "$project/app/video_jobs.py" "$relay/app/"
 install -m 0644 "$project/app/web/"* "$relay/app/web/"
-install -m 0644 "$project/app/video/"* "$relay/app/video/"
+install -m 0644 "$project/app/video/"*.py "$project/app/video/"*.sh "$project/app/video/"*.mp4 "$relay/app/video/"
 {
     printf '%s\n' '[Service]' 'StateDirectory=relay-chat' 'StateDirectoryMode=0700'
     printf '%s\n' 'Environment=HOME=/var/lib/relay-chat' 'Environment=RELAY_VIDEO_DIR=/var/lib/relay-chat/video'
+    printf 'Environment=PATH=%s\n' "$service_path"
     if [[ -n "$username" ]]; then
         printf 'Environment=RELAY_KAGGLE_USER=%s\nLoadCredential=kaggle-token:%s\n' "$username" "$credential"
     elif [[ -f "$backup/50-video.conf" ]]; then
@@ -71,9 +80,21 @@ install -m 0644 "$project/app/video/"* "$relay/app/video/"
 ready=false
 if systemctl daemon-reload && systemctl restart "$service"; then
     for _ in {1..20}; do
-        if check="$(curl -fsS --max-time 2 http://127.0.0.1:17860/api/video 2>/dev/null)" &&
-            python3 -c 'import json,sys; data=json.loads(sys.argv[1]); assert data["demo"]; assert not sys.argv[2] or data["kaggle"]' "$check" "$username"; then
-            ready=true
+        if check="$(curl -fsS --max-time 2 http://127.0.0.1:17860/api/video 2>/dev/null)"; then
+            if python3 -c '
+import json
+import sys
+
+data = json.loads(sys.argv[1])
+if not data["demo"]:
+    print("Video service is missing: " + ", ".join(data.get("missing", ["render tools"])), file=sys.stderr)
+    sys.exit(1)
+if sys.argv[2] and not data["kaggle"]:
+    print("Video service is missing: " + ", ".join(data.get("kaggleMissing", ["Kaggle configuration"])), file=sys.stderr)
+    sys.exit(1)
+' "$check" "$username"; then
+                ready=true
+            fi
             break
         fi
         sleep 1
