@@ -164,3 +164,12 @@ select { max-width: 200px; border-radius: 8px; padding: 6px 9px; border: 1px sol
   .empty { padding-bottom: 20px; }
   .message--user { max-width: 94%; }
 }
+
+.video-download {
+  display: inline-flex;
+  margin-top: 0.6rem;
+  text-decoration: none;
+}
+.selectors [hidden] {
+  display: none;
+}

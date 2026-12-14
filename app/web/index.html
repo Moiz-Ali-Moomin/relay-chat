@@ -29,6 +29,11 @@
           <h1 id="chat-title" title="Chat title">New chat</h1>
         </div>
         <div class="selectors">
+          <select id="video-mode" aria-label="Chat mode" hidden>
+            <option value="chat">Qwen Chat</option>
+            <option value="demo">Video demo</option>
+            <option value="kaggle">Video on Kaggle</option>
+          </select>
           <label class="think" title="Show Qwen's reasoning separately"><input id="thinking" type="checkbox"><span>Think</span></label>
           <select id="model" aria-label="Ollama model"><option value="qwen3:8b">qwen3:8b</option></select>
         </div>

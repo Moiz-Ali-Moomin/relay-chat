@@ -4,7 +4,7 @@ const $ = (id) => document.getElementById(id);
 const ui = Object.fromEntries([
   "shell", "sidebar", "menu", "new-chat", "history", "connection", "connection-label",
   "signal", "reconnect", "chat-title", "model", "thinking", "scroll", "empty", "messages",
-  "notice", "notice-text", "retry", "composer", "message", "send", "stop",
+  "notice", "notice-text", "retry", "composer", "message", "send", "stop", "video-mode",
 ].map((id) => [id, $(id)]));
 
 const storageKey = "relay-chat-v1";
@@ -16,6 +16,9 @@ let running = null;
 let notice = null;
 let storageWarning = "";
 let frame = 0;
+let videoSubmitting = false;
+let checkingVideo = false;
+const terminalVideo = new Set(["done", "failed"]);
 
 function loadState() {
   const defaults = {chats: [], current: null, model: defaultModel, think: false};
@@ -246,6 +249,11 @@ function messageElement(message, pending = false) {
     body.append(node("div", "waiting", message.thinking ? "Thinking…" : "Waiting for Qwen…"));
   }
   article.append(body);
+  if (message.videoId && message.videoState === "done") {
+    const link = node("a", "secondary video-download", "Download MP4");
+    link.href = "/api/video/" + encodeURIComponent(message.videoId) + "/file";
+    body.append(link);
+  }
   if (!human && !pending && message.content) {
     const actions = node("div", "reply-actions");
     actions.append(copyButton(message.content, "Copy response"));
@@ -283,12 +291,20 @@ function scheduleMessages() {
 
 function drawControls() {
   ui.send.hidden = Boolean(running);
-  ui.send.disabled = !connected || !ui.message.value.trim();
+  const mode = ui["video-mode"].value;
+  ui.send.disabled = videoSubmitting || (mode === "chat" && !connected) || !ui.message.value.trim();
+  ui["video-mode"].disabled = Boolean(running) || videoSubmitting;
+  const messaging = mode === "chat";
+  ui.model.hidden = ui.thinking.parentElement.hidden = !messaging;
+  ui.message.maxLength = messaging ? 120000 : 1800;
+  ui.message.placeholder = messaging ? "Message Qwen…" :
+    mode === "demo" ? "Ask to render the museum demo…" : "Describe the motion for the museum shot…";
+  ui.message.setAttribute("aria-label", messaging ? "Message Qwen" : "Video prompt");
   ui.stop.hidden = !running;
   ui.stop.disabled = Boolean(running?.stopping);
   ui.model.disabled = Boolean(running);
   ui.thinking.disabled = Boolean(running);
-  const relevant = notice && (notice.chatId === null || notice.chatId === state.current);
+  const relevant = notice && (notice.chatId === state.current || (notice.chatId === null && messaging));
   ui.notice.hidden = !relevant && !storageWarning;
   ui["notice-text"].textContent = relevant ? notice.text : storageWarning;
   ui.retry.hidden = !relevant || !notice.retry;
@@ -402,7 +418,7 @@ async function generate(chat) {
   try {
     const response = await request("/api/chat", {
       requestId: run.id, model: state.model, think: state.think,
-      messages: chat.messages.filter((message) => !message.partial).map(({role, content}) => ({role, content})),
+      messages: chat.messages.filter((message) => !message.partial && !message.video).map(({role, content}) => ({role, content})),
     }, run.controller.signal);
     if (!response.ok) {
       const payload = await response.json();
@@ -421,10 +437,92 @@ async function generate(chat) {
   }
 }
 
+function applyVideoStatus(message, job) {
+  const content = job.notebook && job.state === "failed"
+    ? job.message + " [Open the Kaggle notebook](" + job.notebook + ")"
+    : job.message;
+  if (message.videoState === job.state && message.content === content) return false;
+  message.videoState = job.state;
+  message.content = content;
+  return true;
+}
+
+async function submitVideo(chat, mode, prompt) {
+  const message = {
+    role: "assistant", model: "Relay Video", video: true, videoId: crypto.randomUUID(),
+    videoState: "queued", content: "Starting video job…",
+  };
+  chat.messages.push(message);
+  notice = null;
+  videoSubmitting = true;
+  saveState();
+  render();
+  ui.scroll.scrollTop = ui.scroll.scrollHeight;
+  try {
+    const response = await request("/api/video", {id: message.videoId, mode, prompt});
+    const job = await response.json();
+    if (response.ok) {
+      applyVideoStatus(message, job);
+    } else {
+      applyVideoStatus(message, {state: "failed", message: job.error || "The video could not start."});
+    }
+  } catch {
+    message.content = "Checking whether the VPS accepted the video job…";
+  } finally {
+    videoSubmitting = false;
+    saveState();
+    render();
+  }
+}
+
+async function checkVideos() {
+  if (checkingVideo || videoSubmitting) return;
+  const pending = state.chats.flatMap((chat) => chat.messages)
+    .filter((message) => message.videoId && !terminalVideo.has(message.videoState));
+  if (!pending.length) return;
+  checkingVideo = true;
+  let changed = false;
+  try {
+    for (const message of pending) {
+      try {
+        const response = await fetch("/api/video/" + encodeURIComponent(message.videoId));
+        if (response.ok) changed = applyVideoStatus(message, await response.json()) || changed;
+        if (response.status === 404) {
+          changed = applyVideoStatus(message, {state: "failed", message: "The VPS did not find this video job. Send the prompt again to retry."}) || changed;
+        }
+      } catch { /* Try again at the next status check. */ }
+    }
+  } finally {
+    checkingVideo = false;
+    if (changed) {
+      saveState();
+      drawMessages();
+    }
+  }
+}
+
+async function setupVideoModes() {
+  try {
+    const response = await fetch("/api/video");
+    if (!response.ok) return;
+    const options = await response.json();
+    for (const option of Array.from(ui["video-mode"].options).slice(1)) {
+      option.disabled = options[option.value] !== true;
+    }
+    ui["video-mode"].hidden = !options.demo && !options.kaggle;
+  } catch { /* Qwen remains available if video is disabled. */ }
+}
+
+ui["video-mode"].addEventListener("change", drawControls);
+void setupVideoModes();
+void checkVideos();
+setInterval(checkVideos, 4000);
+
 ui.composer.addEventListener("submit", (event) => {
   event.preventDefault();
   const content = ui.message.value.trim();
-  if (!content || running || !connected) return;
+  const mode = ui["video-mode"].value;
+  if (!content || running || videoSubmitting || (mode === "chat" && !connected)) return;
   let chat = activeChat();
   if (!chat) {
     const shortened = content.replace(/\s+/g, " ");
@@ -433,11 +531,12 @@ ui.composer.addEventListener("submit", (event) => {
     state.chats.unshift(chat);
     state.current = chat.id;
   }
-  chat.messages.push({role: "user", content});
+  chat.messages.push({role: "user", content, ...(mode === "chat" ? {} : {video: true})});
   ui.message.value = "";
   resizeComposer();
   saveState();
-  void generate(chat);
+  if (mode === "chat") void generate(chat);
+  else void submitVideo(chat, mode, content);
 });
 
 ui.stop.addEventListener("click", async () => {

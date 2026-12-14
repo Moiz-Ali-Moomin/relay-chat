@@ -52,6 +52,26 @@ Set the password for the `relay` login when prompted. Then open `https://www.exa
 
 The app listens on VPS loopback port 17860 and connects to Ollama through loopback port 11435. A new Kaggle session needs the Ollama process and reverse tunnel again. Check deployment status with `systemctl status relay-chat.service`. If the page says Kaggle is disconnected, check `curl http://127.0.0.1:11435/api/tags` on the VPS.
 
+## Render video from Relay Chat
+
+The optional VPS upgrade adds two chat modes. **Video demo** renders two Blender shots, uses the bundled LTX clip for the middle shot, and returns a downloadable MP4. **Video on Kaggle** uses your motion prompt to generate a new middle shot in a private Kaggle notebook. The sample is a silent vertical short set in a miniature museum.
+
+On the VPS, from this checkout, run:
+
+```bash
+sudo bash deploy/install-video.sh
+```
+
+Refresh the existing Relay Chat page and choose **Video demo**. The service must already be running, and Blender and FFmpeg must be installed on the VPS.
+
+To enable new Kaggle renders, run the installer with your Kaggle profile username:
+
+```bash
+sudo bash deploy/install-video.sh YOUR_KAGGLE_USERNAME
+```
+
+Enter your Kaggle API token at the hidden VPS terminal prompt. If Debian is missing virtual environment support, install `python3-venv` first. Refresh Relay Chat, select **Video on Kaggle**, then send a motion prompt such as “Slowly push toward the globe and keep both subjects in frame.” The job status and **Download MP4** appear in the chat. New generations require Kaggle GPU access and internet enabled for notebook runs.
+
 ## Run on your PC
 
 With the local SSH forward already listening on `127.0.0.1:11435`, run `python app/relay_chat.py` with Python 3.10 or newer. Open `http://127.0.0.1:7860` if your browser does not open automatically.

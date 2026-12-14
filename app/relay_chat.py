@@ -4,12 +4,15 @@ import argparse
 import http.client
 import json
 import re
+import shutil
 import socket
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
+
+from video_jobs import JOB_ID, VideoJobs
 
 LOOPBACK = "127.0.0.1"
 WEB = Path(__file__).resolve().parent / "web"
@@ -34,6 +37,7 @@ class RelayServer(ThreadingHTTPServer):
         self.ollama_port = ollama_port
         self.generations = {}
         self.lock = threading.Lock()
+        self.videos = VideoJobs.from_environment()
         super().__init__((LOOPBACK, port), RelayHandler)
         self.host = f"{LOOPBACK}:{self.server_port}"
         self.origin = f"http://{self.host}"
@@ -100,6 +104,11 @@ class RelayHandler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/api/models":
             self.get_models()
+        elif path == "/api/video":
+            options = self.server.videos.options() if self.server.videos else {"demo": False, "kaggle": False}
+            self.json_response(200, options)
+        elif match := re.fullmatch(rf"/api/video/({JOB_ID})(/file)?", path):
+            self.get_video(*match.groups())
         elif path in ASSETS:
             filename, content_type = ASSETS[path]
             data = (WEB / filename).read_bytes()
@@ -107,6 +116,34 @@ class RelayHandler(BaseHTTPRequestHandler):
             self.wfile.write(data)
         else:
             self.json_response(404, {"error": "Page not found."})
+
+    def get_video(self, job_id, download):
+        videos = self.server.videos
+        job = videos.get(job_id) if videos else None
+        if not job or (download and job["state"] != "done"):
+            self.json_response(404, {"error": "Video is still rendering or could not be found."})
+            return
+        if not download:
+            self.json_response(200, job)
+            return
+        path = videos.root / job_id / "short.mp4"
+        try:
+            handle = path.open("rb")
+        except FileNotFoundError:
+            self.json_response(404, {"error": "The video file is unavailable."})
+            return
+        with handle:
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(path.stat().st_size))
+            self.send_header("Content-Disposition", 'attachment; filename="relay-short.mp4"')
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                shutil.copyfileobj(handle, self.wfile)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
     def read_request(self):
         if self.headers.get_content_type() != "application/json":
@@ -124,10 +161,21 @@ class RelayHandler(BaseHTTPRequestHandler):
             return
         try:
             payload = self.read_request()
+            path = urlsplit(self.path).path
+            if path == "/api/video":
+                if not self.server.videos:
+                    self.json_response(503, {"error": "Video setup is incomplete on the VPS."})
+                    return
+                try:
+                    job = self.server.videos.start(payload)
+                except RuntimeError as error:
+                    self.json_response(409, {"error": str(error)})
+                    return
+                self.json_response(202, job)
+                return
             request_id = payload.get("requestId")
             if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
                 raise ValueError("Invalid request ID.")
-            path = urlsplit(self.path).path
             if path == "/api/stop":
                 self.server.stop(request_id)
                 self.json_response(200, {"ok": True})

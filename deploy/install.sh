@@ -184,7 +184,7 @@ if [[ -z "$client_ca" ]]; then
   printf 'Using the existing certificate for %s.\n' "$site_host"
 fi
 
-install -d -m 0755 "$config_dir" "$app_dir/app/web"
+install -d -m 0755 "$config_dir" "$app_dir/app/web" "$app_dir/app/video"
 credential_file="$config_dir/htpasswd"
 if [[ ! -s "$credential_file" ]]; then
   nginx_group="$(awk '{ sub(/#.*/, ""); sub(/;[[:space:]]*$/, ""); if ($1 == "user") { print (NF > 2 ? $3 : $2); exit } }' "$work/nginx-config")"
@@ -200,7 +200,8 @@ if [[ ! -s "$credential_file" ]]; then
   install -g "$nginx_group" -m 0640 "$credentials" "$credential_file"
 fi
 
-install -m 0644 "$source_dir/../app/relay_chat.py" "$app_dir/app/relay_chat.py"
+install -m 0644 "$source_dir/../app/relay_chat.py" "$source_dir/../app/video_jobs.py" "$app_dir/app/"
+install -m 0644 "$source_dir/../app/video/"* "$app_dir/app/video/"
 install -m 0644 "$source_dir/../app/web/"* "$app_dir/app/web/"
 install -m 0644 "$source_dir/systemd/relay-chat.service" /etc/systemd/system/relay-chat.service
 systemctl daemon-reload
